@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+*:Zone.Identifier
+data/raw/
+out/
+qdrant_storage/
+Downloads/

@@ -1,0 +1,33 @@
+name: fbench-rag
+
+services:
+  app:
+    build: .
+    container_name: fbench-rag
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ./data:/app/data          # data/meta from git, data/raw = PDFs (not in git)
+      - ./out:/app/out            # parse/embedding caches, doc registry, app logs
+      - models:/root/.cache       # docling model weights, downloaded once
+    depends_on:
+      - qdrant
+    networks: [default, proxy]
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.0  # same version as local (BM25 text index needs 1.20)
+    container_name: fbench-qdrant
+    restart: unless-stopped
+    volumes:
+      - qdrant:/qdrant/storage
+    networks: [default]           # internal only: not reachable from Caddy or the internet
+
+volumes:
+  models:
+  qdrant:
+
+networks:
+  proxy:
+    external: true

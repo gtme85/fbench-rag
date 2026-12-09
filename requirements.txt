@@ -1,0 +1,11 @@
+docling==2.155.0
+fastapi==0.165.1
+numpy==2.5.5
+pydantic==2.14.4
+pymupdf==2.2
+pymupdf4llm==2.2
+python-multipart==0.0.34
+qdrant-client==1.20.0
+requests==2.34.2
+uvicorn==0.55.0
+wordninja==2.0.0

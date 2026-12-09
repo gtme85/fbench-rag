@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вопросы по отчётности</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6b6b70; --line:#e3e3e6; --bg:#fafafa; --accent:#2f5bd3; --bad:#b3261e; --ok:#1b7f3b; --warn:#a15c00; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; display:grid; grid-template-columns: 340px 1fr; gap: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 15px; margin: 0 0 10px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .muted { color:var(--muted); font-size:13px; }
+  button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:8px; padding:7px 12px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  textarea { width:100%; font:inherit; border:1px solid var(--line); border-radius:8px; padding:10px; resize:vertical; min-height:70px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } td { padding:4px 2px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .status-indexed,.status-unchanged { color:var(--ok); } .status-error { color:var(--bad); } .status-processing,.status-queued { color:var(--warn); }
+  #answer { white-space: normal; } #answer p { margin: 0 0 8px; } #answer ul { margin:0 0 8px; padding-left:20px; }
+  .cite { color:var(--accent); font-weight:600; text-decoration:none; }
+  .src { border-top:1px solid var(--line); padding:8px 0; font-size:13px; }
+  .src details summary { cursor:pointer; color:var(--muted); }
+  .src pre { white-space:pre-wrap; font-size:12px; background:var(--bg); padding:8px; border-radius:6px; max-height:240px; overflow:auto; }
+  .flags { margin-top:10px; font-size:13px; } .flag-bad { color:var(--bad); } .flag-ok { color:var(--ok); } .flag-warn { color:var(--warn); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .drop { border:2px dashed var(--line); border-radius:10px; padding:16px; text-align:center; color:var(--muted); cursor:pointer; }
+  .drop.over { border-color:var(--accent); color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>Отчётность компаний</h1>
+    <p class="muted">Загрузите PDF (10-K, 10-Q, 8-K, презентации) и задавайте вопросы.</p>
+    <div class="card">
+      <h2>Загрузка</h2>
+      <div id="drop" class="drop">Перетащите PDF сюда или нажмите, чтобы выбрать</div>
+      <input id="files" type="file" accept="application/pdf" multiple hidden>
+      <div id="jobs" class="muted" style="margin-top:10px"></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Документы в базе <span id="doccount" class="muted"></span></h2>
+      <table id="docs"></table>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Вопрос</h2>
+      <textarea id="q" placeholder="Например: какая была валовая маржа автомобильного бизнеса Tesla в Q3 2026 без учёта регуляторных кредитов?"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="ask" class="primary">Спросить</button>
+        <span id="askstatus" class="muted"></span>
+      </div>
+    </div>
+    <div id="result" class="card" style="margin-top:16px; display:none">
+      <div id="answer"></div>
+      <div id="meta" class="muted"></div>
+      <div id="flags" class="flags"></div>
+      <div class="row" style="margin-top:12px">
+        <button data-rating="up">👍 Верно</button>
+        <button data-rating="down">👎 Неверно</button>
+        <input id="comment" placeholder="Комментарий: что не так / что ожидали" style="flex:1; min-width:200px; font:inherit; padding:7px; border:1px solid var(--line); border-radius:8px">
+        <span id="fbstatus" class="muted"></span>
+      </div>
+      <h2 style="margin-top:16px">Источники</h2>
+      <div id="sources"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let current = null;
+
+function md(text) {  // минимальная разметка: абзацы, списки, **жирный**, ссылки на источники [n]
+  const lines = esc(text).split("\n"); let html = "", inList = false;
+  for (let l of lines) {
+    l = l.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\[(\d+)\]/g, '<a class="cite" href="#src$1">[$1]</a>');
+    if (/^\s*[-*•]\s+/.test(l)) { if (!inList) { html += "<ul>"; inList = true; } html += "<li>" + l.replace(/^\s*[-*•]\s+/, "") + "</li>"; }
+    else { if (inList) { html += "</ul>"; inList = false; } if (l.trim()) html += "<p>" + l + "</p>"; }
+  }
+  return html + (inList ? "</ul>" : "");
+}
+
+async function refresh() {
+  const r = await fetch("/api/documents"); const d = await r.json();
+  $("#doccount").textContent = `(${d.documents.length})`;
+  $("#docs").innerHTML = d.documents.map(x =>
+    `<tr><td><a href="/pdf/${esc(x.doc_name)}" target="_blank">${esc(x.doc_name)}</a></td><td>${esc(x.company)}</td><td>${esc(x.doc_type)}</td><td>${esc(x.doc_period)}</td></tr>`).join("");
+  $("#jobs").innerHTML = d.jobs.map(j => `<div>${esc(j.file)} → <span class="status-${j.status}">${
+      {queued:"в очереди", processing:"обрабатывается…", indexed:"готово", unchanged:"уже в базе", error:"ошибка"}[j.status] || j.status}</span>`
+      + (j.doc_name ? ` <b>${esc(j.doc_name)}</b>` : "") + (j.points ? `, ${j.points} фрагм.` : "") + (j.seconds ? `, ${j.seconds} с` : "")
+      + (j.error ? `<br><span class="status-error">${esc(j.error)}</span>` : "") + "</div>").join("");
+  const busy = d.jobs.some(j => j.status === "queued" || j.status === "processing");
+  setTimeout(refresh, busy ? 3000 : 15000);
+}
+
+async function upload(fileList) {
+  const fd = new FormData(); for (const f of fileList) fd.append("files", f);
+  const r = await fetch("/api/upload", {method: "POST", body: fd});
+  if (!r.ok) alert(await r.text());
+  refresh();
+}
+
+async function ask() {
+  const q = $("#q").value.trim(); if (!q) return;
+  $("#ask").disabled = true; $("#askstatus").textContent = "ищу и отвечаю… (обычно 10–20 с)";
+  $("#result").style.display = "none"; $("#fbstatus").textContent = ""; $("#comment").value = "";
+  try {
+    const r = await fetch("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({question: q})});
+    if (!r.ok) throw new Error(await r.text());
+    current = await r.json();
+    $("#answer").innerHTML = md(current.answer);
+    $("#meta").textContent = `${current.seconds} с · $${current.cost_usd} · фильтр: ${current.analysis.company ?? "все компании"}, годы ${JSON.stringify(current.analysis.fiscal_years)}`
+      + (current.sub_questions.length ? ` · под-вопросов: ${current.sub_questions.length}` : "");
+    $("#sources").innerHTML = current.sources.map(s => `<div class="src" id="src${s.n}">
+        <b>[${s.n}]</b> <a href="/pdf/${esc(s.doc_name)}#page=${s.pages[0]}" target="_blank">${esc(s.doc_name)}, стр. ${s.pages.join(", ")}</a>
+        <span class="muted"> ${esc(s.section)}</span>
+        <details><summary>текст фрагмента</summary><pre>${esc(s.text)}</pre></details></div>`).join("");
+    $("#result").style.display = "block";
+    $("#flags").innerHTML = '<span class="muted">проверяю ответ по источникам…</span>';
+    check(current.id);
+  } catch (e) { alert(e.message); }
+  $("#ask").disabled = false; $("#askstatus").textContent = "";
+}
+
+async function check(id) {
+  const r = await fetch(`/api/check/${id}`, {method: "POST"}); const c = await r.json();
+  if (!current || current.id !== id) return;
+  let html = c.contradicted ? `<div class="flag-bad">⚠ ${c.contradicted} утвержд. противоречат источникам</div>`
+           : c.unsupported ? `<div class="flag-warn">? ${c.unsupported} утвержд. не найдены в источниках</div>`
+           : `<div class="flag-ok">✓ все утверждения подтверждаются источниками</div>`;
+  if (c.false_refusal) html += `<div class="flag-bad">⚠ бот пишет «данных нет», но они есть в источниках</div>`;
+  else if (c.answered === "none") html += `<div class="flag-warn">ℹ бот не дал ответа: проверьте, нет ли данных в других документах</div>`;
+  else if (c.answered === "partial") html += `<div class="flag-warn">ℹ ответ неполный: часть запрошенного бот не нашёл</div>`;
+  html += c.flagged.map(f => `<div class="muted">• ${esc(f.verdict)}: ${esc(f.claim)} — ${esc(f.note)}</div>`).join("");
+  $("#flags").innerHTML = html;
+}
+
+document.querySelectorAll("[data-rating]").forEach(b => b.onclick = async () => {
+  if (!current) return;
+  await fetch("/api/feedback", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: current.id, rating: b.dataset.rating, comment: $("#comment").value})});
+  $("#fbstatus").textContent = "спасибо, сохранено";
+});
+
+const drop = $("#drop");
+drop.onclick = () => $("#files").click();
+$("#files").onchange = e => upload(e.target.files);
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files); };
+$("#ask").onclick = ask;
+$("#q").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) ask(); };
+refresh();
+</script>
+</body>
+</html>
