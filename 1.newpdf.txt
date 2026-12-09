@@ -1,0 +1,5 @@
+rsync -avz data/raw/ out/doc_registry.json ...   # те же команды, что в пункте 2
+rsync -avz out/parsed/ neo1@<IP>:/home/neo1/fbench-rag/out/parsed/
+
+
+docker compose run --rm app python s07_index.py

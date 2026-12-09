@@ -5,13 +5,13 @@ services:
     build: .
     container_name: fbench-rag
     restart: unless-stopped
+    mem_limit: 700m               # VPS has 1.6 GB: a runaway upload must not take down the other apps
     env_file: .env
     environment:
       QDRANT_URL: http://qdrant:6333
     volumes:
       - ./data:/app/data          # data/meta from git, data/raw = PDFs (not in git)
       - ./out:/app/out            # parse/embedding caches, doc registry, app logs
-      - models:/root/.cache       # docling model weights, downloaded once
     depends_on:
       - qdrant
     networks: [default, proxy]
@@ -20,12 +20,12 @@ services:
     image: qdrant/qdrant:v1.20.0  # same version as local (BM25 text index needs 1.20)
     container_name: fbench-qdrant
     restart: unless-stopped
+    mem_limit: 400m
     volumes:
       - qdrant:/qdrant/storage
     networks: [default]           # internal only: not reachable from Caddy or the internet
 
 volumes:
-  models:
   qdrant:
 
 networks:

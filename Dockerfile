@@ -1,13 +1,11 @@
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-# docling (opencv) needs these at runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# CPU-only torch first: otherwise docling pulls the CUDA build (~5 GB) that the VPS cannot use
-RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# no docling/torch in production: the VPS has 1.6 GB RAM, docling needs 2-4 GB.
+# Table pages of NEW uploads fall back to pymupdf4llm; for best quality parse locally and rsync out/parsed.
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY . .

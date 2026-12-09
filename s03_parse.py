@@ -14,6 +14,7 @@
   python s03_parse.py --plan                     # только план и оценка времени, без парсинга
   python s03_parse.py PEPSICO_2023Q1_EARNINGS    # конкретные документы
   python s03_parse.py                            # все PDF из data/raw
+  python s03_parse.py --gpu [доки...]            # docling на облачном GPU (Modal, см. modal_docling.py)
 """
 import hashlib
 import io
@@ -21,7 +22,8 @@ import json
 import sys
 import time
 from datetime import datetime, timezone
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from pathlib import Path
 
 import pymupdf
@@ -56,6 +58,16 @@ def plan(doc: pymupdf.Document) -> tuple[int, list[tuple[int, str, str | None]]]
 _converters: dict[bool, object] = {}
 
 
+HAVE_DOCLING = find_spec("docling") is not None
+
+
+def _version(pkg: str) -> str | None:
+    try:
+        return version(pkg)
+    except PackageNotFoundError:
+        return None
+
+
 def docling_page(doc: pymupdf.Document, page: int, ocr: bool) -> str:
     from docling.datamodel.base_models import DocumentStream, InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
@@ -73,6 +85,28 @@ def docling_page(doc: pymupdf.Document, page: int, ocr: bool) -> str:
     return result.document.export_to_markdown(compact_tables=True)
 
 
+def _docling_local(doc: pymupdf.Document, page: int, ocr: bool):
+    t0 = time.perf_counter()
+    try:
+        return docling_page(doc, page, ocr), time.perf_counter() - t0
+    except Exception as e:
+        return e
+
+
+def page_bytes(doc: pymupdf.Document, page: int) -> bytes:
+    one = pymupdf.open()
+    one.insert_pdf(doc, from_page=page, to_page=page)
+    return one.tobytes()
+
+
+def docling_remote(doc: pymupdf.Document, heavy: list):
+    """Все тяжёлые страницы документа уходят на Modal пачкой; .map сохраняет порядок."""
+    from modal_docling import DoclingGPU
+    blobs = [page_bytes(doc, i) for i, _, _ in heavy]
+    ocrs = [r == "docling_ocr" for _, _, r in heavy]
+    return DoclingGPU().parse.map(blobs, ocrs, return_exceptions=True)
+
+
 def pymupdf4llm_pages(doc: pymupdf.Document, pages: list[int]) -> dict[int, str]:
     import pymupdf4llm
     if not pages:
@@ -82,7 +116,7 @@ def pymupdf4llm_pages(doc: pymupdf.Document, pages: list[int]) -> dict[int, str]
 
 
 # ---------- документ ----------
-def parse_doc(path: Path) -> dict:
+def parse_doc(path: Path, gpu: bool = False) -> dict:
     digest = sha256(path)
     out_path = CACHE / f"{digest}.json"
     if out_path.exists() and json.loads(out_path.read_text())["pipeline_version"] == PIPELINE_VERSION:
@@ -101,17 +135,24 @@ def parse_doc(path: Path) -> dict:
         pages[i] = {"parser": "pymupdf4llm", "text": md}
     print(f"  pymupdf4llm: {len(text_pages)} стр. за {time.perf_counter() - t0:.0f}с")
 
-    # 2) остальные — постранично
+    # 2) docling — постранично, локально или на GPU (Modal)
     heavy = [(i, k, r) for i, k, r in routes if r in ("docling", "docling_ocr")]
-    for n, (i, kind, route) in enumerate(heavy, 1):
-        t0 = time.perf_counter()
-        try:
-            text, parser = docling_page(doc, i, ocr=route == "docling_ocr"), route
-        except Exception as e:  # одна битая страница не должна ронять документ
-            print(f"  ! docling упал на стр.{i}: {e!r} -> fallback pymupdf4llm")
-            text, parser = pymupdf4llm_pages(doc, [i]).get(i, ""), "pymupdf4llm_fallback"
+    if heavy and not gpu and not HAVE_DOCLING:  # прод на маленьком VPS: docling не установлен (нужно 2–4 ГБ RAM)
+        print(f"  docling не установлен: {len(heavy)} стр. таблиц/сканов -> pymupdf4llm (таблицы хуже)")
+        for i, md in pymupdf4llm_pages(doc, [i for i, _, _ in heavy]).items():
+            pages[i] = {"parser": "pymupdf4llm_nodocling", "text": md}
+        heavy = []
+    results = docling_remote(doc, heavy) if gpu and heavy else (
+        _docling_local(doc, i, r == "docling_ocr") for i, _, r in heavy)
+    for n, ((i, kind, route), res) in enumerate(zip(heavy, results), 1):
+        if isinstance(res, Exception):  # одна битая страница не должна ронять документ
+            print(f"  ! docling упал на стр.{i}: {res!r} -> fallback pymupdf4llm")
+            text, parser, sec = pymupdf4llm_pages(doc, [i]).get(i, ""), "pymupdf4llm_fallback", 0.0
+        else:
+            text, sec = res
+            parser = route + ("_gpu" if gpu else "")
         pages[i] = {"parser": parser, "text": text}
-        print(f"  [{n}/{len(heavy)}] стр.{i} {kind} {route} {time.perf_counter() - t0:.1f}с {len(text)}ch")
+        print(f"  [{n}/{len(heavy)}] стр.{i} {kind} {parser} {sec:.1f}с {len(text)}ch")
     for i, kind, route in routes:
         if route == "pymupdf":
             pages[i] = {"parser": "pymupdf", "text": doc[i].get_text()}
@@ -123,7 +164,7 @@ def parse_doc(path: Path) -> dict:
         "exhibit_start": ex,
         "pipeline_version": PIPELINE_VERSION,
         "parsed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "versions": {p: version(p) for p in ("pymupdf", "pymupdf4llm", "docling")},
+        "versions": {p: _version(p) for p in ("pymupdf", "pymupdf4llm", "docling")},
         "seconds": round(time.perf_counter() - t_doc, 1),
         # page — с 0, как в FinanceBench; пользователю показывать page + 1
         "pages": [{"page": i, "kind": k, **pages[i]} for i, k, r in routes if r is not None],
@@ -149,9 +190,19 @@ def main() -> None:
     if "--plan" in sys.argv:
         return
 
-    for f in files:
-        print(f"== {f.stem}")
-        parse_doc(f)
+    gpu = "--gpu" in sys.argv
+    if not gpu:
+        for f in files:
+            print(f"== {f.stem}")
+            parse_doc(f)
+        return
+
+    import modal
+    from modal_docling import app
+    with modal.enable_output(), app.run():  # одно эфемерное приложение на весь прогон
+        for f in files:
+            print(f"== {f.stem}")
+            parse_doc(f, gpu=True)
 
 
 if __name__ == "__main__":
